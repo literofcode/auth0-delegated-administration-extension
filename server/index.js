@@ -2,22 +2,27 @@ import path from 'path';
 import morgan from 'morgan';
 import Express from 'express';
 import bodyParser from 'body-parser';
-import cookieParser from 'cookie-parser';
 import * as tools from '../vendor/auth0-extension-tools';
-import { routes } from '../vendor/auth0-extension-express-tools';
 
-import api from './routes/api';
 import hooks from './routes/hooks';
 import meta from './routes/meta';
-import htmlRoute from './routes/html';
+import htmlRoute, { assetRoute } from './routes/html';
+import ccpApi from './ccp/routes';
 import config from './lib/config';
 import logger from './lib/logger';
-import { errorHandler } from './lib/middlewares';
 
+// CCP fork of the Delegated Administration Extension.
+//
+// The stock DAE's screens and API (/api/users, /api/connections, the dashboard
+// admin login, hooks scripts...) are removed: they list and change any user
+// with no application scoping. What's left of the stock extension is the
+// install and uninstall hooks, /meta, and the webtask plumbing.
 export default function (cfg, storageProvider) {
   config.setProvider(cfg);
 
-  const storage = storageProvider
+  // Kept for the extension runtime's storage contract, though the CCP routes
+  // don't store anything.
+  storageProvider // eslint-disable-line no-unused-expressions
     ? new tools.WebtaskStorageContext(storageProvider, { force: 1 })
     : new tools.FileStorageContext(path.join(__dirname, './data.json'), { mergeWrites: true });
 
@@ -26,42 +31,25 @@ export default function (cfg, storageProvider) {
     if (req.webtaskContext) {
       config.setProvider(tools.configProvider.fromWebtaskContext(req.webtaskContext));
     }
-
     next();
   });
   app.use(morgan(':method :url :status :response-time ms - :res[content-length]', {
     stream: logger.stream
   }));
-  app.use(bodyParser.json());
-  app.use(bodyParser.urlencoded({ extended: false }));
+  app.use(bodyParser.json({ limit: '32kb' }));
 
-  // Configure routes.
-  app.use(routes.dashboardAdmins({
-    secret: config('EXTENSION_SECRET'),
-    audience: 'urn:delegated-admin',
-    rta: config('AUTH0_RTA').replace('https://', ''),
-    domain: config('AUTH0_DOMAIN'),
-    baseUrl: config('PUBLIC_WT_URL'),
-    webtaskUrl: config('PUBLIC_WT_URL'),
-    clientName: 'Delegated Administration',
-    noAccessToken: true,
-    urlPrefix: '/admins',
-    sessionStorageKey: 'delegated-admin:apiToken',
-    scopes: 'read:clients delete:clients read:connections read:connections_options read:users update:users delete:users create:users read:logs read:device_credentials update:device_credentials delete:device_credentials read:authentication_methods delete:authentication_methods'
-  }));
-
-  app.use('/api', api(storage));
-  app.use('/app', Express.static(path.join(__dirname, '../dist')));
+  app.use('/api/ccp', ccpApi());
+  app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
+  app.use('/app', assetRoute(), (req, res) => res.sendStatus(404));
   app.use('/meta', meta());
   app.use('/.extensions', hooks());
 
-  // Fallback to rendering HTML.
-  app.get('*', cookieParser(), htmlRoute());
+  // Every other GET is a screen.
+  app.get('*', htmlRoute());
 
-
-  const logError = (message) => logger.log('error', message );
-
-  // Generic error handler.
-  app.use(errorHandler(logError));
+  app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
+    logger.log('error', err && err.stack ? err.stack : String(err));
+    res.status(500).json({ error: 'Something went wrong' });
+  });
   return app;
-};
+}

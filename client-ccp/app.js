@@ -1,0 +1,257 @@
+// Customer Care Portal screens for the CCP fork of the Delegated
+// Administration Extension.
+//
+// Ported from the Universal Portals proof of concept. There, each screen was
+// an HTML block that read flow output from a hidden element and had to be
+// rebuilt by a full page load. Here the screens call the extension's own
+// /api/ccp endpoints, and the server decides what a CCP user may see. Nothing
+// in this file is a security control.
+(function () {
+  'use strict';
+
+  var CFG = window.CCP_CONFIG;
+  var ROOT = document.getElementById('ccp-root');
+  var TOKEN_KEY = 'ccp:id_token';
+  var AUTH_KEY = 'ccp:auth';
+
+  // ---------- helpers ----------
+
+  function esc(s) {
+    var d = document.createElement('div');
+    d.textContent = s == null ? '' : String(s);
+    return d.innerHTML;
+  }
+  function pills(arr, cls) {
+    if (!arr || !arr.length) return '<span class="ccp-mut">none</span>';
+    return arr.map(function (a) { return '<span class="ccp-pill ' + (cls || '') + '">' + esc(a) + '</span>'; }).join(' ');
+  }
+  function dash(v) { return v == null || v === '' ? '<span class="ccp-mut">—</span>' : esc(v); }
+  function fmtDate(s) { if (!s) return ''; var d = new Date(s); return isNaN(d) ? String(s) : d.toLocaleString(); }
+  function initials(name, email) {
+    var n = (name || email || '?').trim(); var p = n.split(/\s+/);
+    return (p.length > 1 ? p[0][0] + p[p.length - 1][0] : n.slice(0, 2)).toUpperCase();
+  }
+  function randomString() {
+    var a = new Uint8Array(24); crypto.getRandomValues(a);
+    return Array.prototype.map.call(a, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+  }
+  function decodeJwt(t) {
+    var p = t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(decodeURIComponent(escape(atob(p))));
+  }
+  function store() { try { return window.sessionStorage; } catch (e) { return null; } }
+
+  // ---------- sign-in ----------
+  // Implicit flow for an ID token, as the stock DAE uses. The server verifies
+  // the token's signature, issuer and audience on every API call; the checks
+  // here (state, nonce, expiry) only stop a bad token being stored.
+
+  function login(returnTo) {
+    var s = store(); var state = randomString(); var nonce = randomString();
+    if (s) s.setItem(AUTH_KEY, JSON.stringify({ state: state, nonce: nonce, returnTo: returnTo || '' }));
+    var q = new URLSearchParams({
+      response_type: 'id_token',
+      response_mode: 'fragment',
+      client_id: CFG.CLIENT_ID,
+      redirect_uri: CFG.BASE_URL + '/login',
+      scope: 'openid profile email',
+      state: state,
+      nonce: nonce
+    });
+    window.location.assign('https://' + CFG.AUTH0_DOMAIN + '/authorize?' + q.toString());
+  }
+
+  function logout() {
+    var s = store(); if (s) { s.removeItem(TOKEN_KEY); s.removeItem(AUTH_KEY); }
+    var q = new URLSearchParams({ client_id: CFG.CLIENT_ID, returnTo: CFG.BASE_URL });
+    window.location.assign('https://' + CFG.AUTH0_DOMAIN + '/v2/logout?' + q.toString());
+  }
+
+  function token() {
+    var s = store(); var t = s && s.getItem(TOKEN_KEY);
+    if (!t) return null;
+    try { if (decodeJwt(t).exp * 1000 < Date.now() + 30000) return null; } catch (e) { return null; }
+    return t;
+  }
+
+  function handleCallback() {
+    var s = store();
+    var hash = new URLSearchParams(window.location.hash.slice(1));
+    var saved = {}; try { saved = JSON.parse((s && s.getItem(AUTH_KEY)) || '{}'); } catch (e) { saved = {}; }
+    if (s) s.removeItem(AUTH_KEY);
+    if (hash.get('error')) return showError('Sign-in failed: ' + (hash.get('error_description') || hash.get('error')));
+    var t = hash.get('id_token');
+    if (!t || !saved.state || hash.get('state') !== saved.state) return showError('Sign-in failed. Try again.', true);
+    try { if (decodeJwt(t).nonce !== saved.nonce) return showError('Sign-in failed. Try again.', true); } catch (e) { return showError('Sign-in failed. Try again.', true); }
+    if (s) s.setItem(TOKEN_KEY, t);
+    navigate(saved.returnTo || '', true);
+  }
+
+  // ---------- API ----------
+
+  function api(method, path, body) {
+    var t = token();
+    if (!t) { login(currentRoute()); return new Promise(function () {}); }
+    return fetch(CFG.BASE_PATH + 'api/ccp' + path, {
+      method: method,
+      headers: { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    }).then(function (res) {
+      if (res.status === 401) { var s = store(); if (s) s.removeItem(TOKEN_KEY); login(currentRoute()); return new Promise(function () {}); }
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) { var err = new Error(data.error || ('Request failed (' + res.status + ')')); err.status = res.status; throw err; }
+        return data;
+      });
+    });
+  }
+
+  // ---------- routing ----------
+  // Routes are relative to the extension's base path:
+  //   ''             search and work queue (?q=term)
+  //   'users/<id>'   customer detail
+  //   'login'        sign-in callback
+
+  function currentRoute() {
+    var p = window.location.pathname;
+    var rel = p.indexOf(CFG.BASE_PATH) === 0 ? p.slice(CFG.BASE_PATH.length) : p.replace(/^\//, '');
+    return rel + window.location.search;
+  }
+  function navigate(route, replace) {
+    var url = CFG.BASE_PATH + route;
+    if (replace) window.history.replaceState(null, '', url); else window.history.pushState(null, '', url);
+    render();
+  }
+  window.addEventListener('popstate', render);
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('[data-nav]');
+    if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault(); navigate(a.getAttribute('data-nav'));
+  });
+
+  var agent = null; // { email, name, apps }, loaded once per page load
+
+  function render() {
+    var route = currentRoute();
+    if (route.indexOf('login') === 0) return handleCallback();
+    if (!token()) return login(route);
+
+    var load = agent ? Promise.resolve(agent) : api('GET', '/me').then(function (me) { agent = me; return me; });
+    load.then(function () {
+      var path = route.split('?')[0];
+      var m = /^users\/([^/]+)$/.exec(path);
+      if (m) return detailPage(decodeURIComponent(m[1]));
+      return searchPage(new URLSearchParams(route.split('?')[1] || '').get('q') || '');
+    }).catch(function (e) {
+      if (e.status === 403) return showError('This account isn\'t set up as a CCP user. Sign in with a CCP user account.', true);
+      return showError(e.message);
+    });
+  }
+
+  // ---------- layout ----------
+
+  var EMBLEM = (function () {
+    var tips = [[1.93, 47.06], [5.47, 40.11], [10.59, 34.22], [16.98, 29.75], [24.26, 26.95], [32, 26], [39.74, 26.95], [47.02, 29.75], [53.41, 34.22], [58.53, 40.11], [62.07, 47.06]];
+    var d = 'M32 58 L1.93 47.06 ';
+    for (var i = 1; i < tips.length; i++) d += 'A7.8 7.8 0 0 1 ' + tips[i][0] + ' ' + tips[i][1] + ' ';
+    var lines = tips.map(function (t) { return '<line x1="32" y1="58" x2="' + t[0] + '" y2="' + t[1] + '" stroke="#DA291C" stroke-width="1.4" stroke-linecap="round"/>'; }).join('');
+    return '<svg class="ccp-emblem" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="' + d + 'Z" fill="#FBCE07" stroke="#DA291C" stroke-width="2.2" stroke-linejoin="round"/>' + lines + '</svg>';
+  })();
+
+  function header() {
+    return '<div class="ccp-top"></div><div class="ccp-head">' + EMBLEM +
+      '<div><div class="ccp-title">' + esc(CFG.TITLE) + '</div><div class="ccp-sub">Delegated user administration</div></div>' +
+      '<div class="ccp-spacer"></div>' +
+      (token() ? '<button type="button" class="ccp-signout" id="ccp-signout">Sign out</button>' : '') + '</div>';
+  }
+  function mount(html) {
+    ROOT.innerHTML = header() + html;
+    var so = document.getElementById('ccp-signout'); if (so) so.addEventListener('click', logout);
+  }
+  function showError(msg, offerSignIn) {
+    mount('<div class="ccp-err">' + esc(msg) + '</div>' +
+      (offerSignIn ? '<p><button type="button" class="ccp-btn" id="ccp-signin">Sign in</button></p>' : ''));
+    var b = document.getElementById('ccp-signin');
+    if (b) b.addEventListener('click', function () { var s = store(); if (s) s.removeItem(TOKEN_KEY); login(''); });
+  }
+
+  // ---------- search and work queue ----------
+
+  function table(rows, reason) {
+    var t = '<table class="ccp-table"><thead><tr><th>Name</th><th>Email</th><th>App access</th><th>' + (reason ? 'Reason' : 'Loyalty card') + '</th><th></th></tr></thead><tbody>';
+    rows.forEach(function (u) {
+      var am = u.app_metadata || {};
+      t += '<tr class="ccp-row" data-nav="users/' + esc(encodeURIComponent(u.user_id)) + '">' +
+        '<td class="ccp-name">' + dash(u.name) + '</td>' +
+        '<td>' + esc(u.email || '') + '</td>' +
+        '<td>' + pills(am.appAccess, 'alt') + '</td>' +
+        '<td>' + (reason ? dash(am.closure_reason) : dash(am.loyaltyCard)) + '</td>' +
+        '<td class="ccp-chev">›</td></tr>';
+    });
+    return t + '</tbody></table>';
+  }
+
+  function searchPage(term) {
+    mount('<div class="ccp-scope"><span class="lbl">Signed in as</span> <b>' + esc(agent.email) + '</b>' +
+      '<span class="lbl" style="margin-left:6px">Administering</span> ' + pills(agent.apps) +
+      '<span class="brk"></span><span class="ccp-mut">Look up a customer by their email address or phone number. Results are scoped to these applications.</span></div>' +
+      '<form class="ccp-searchbar" id="ccp-search"><input id="ccp-q" class="ccp-input" type="text" autocomplete="off" placeholder="Look up a customer by email address or phone number" value="' + esc(term) + '">' +
+      '<button type="submit" class="ccp-btn">Search</button></form>' +
+      '<div id="ccp-results"><div class="ccp-loading">Loading…</div></div>');
+
+    document.getElementById('ccp-search').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var v = document.getElementById('ccp-q').value.trim();
+      navigate(v ? '?q=' + encodeURIComponent(v) : '');
+    });
+
+    var res = document.getElementById('ccp-results');
+    api('GET', '/search?q=' + encodeURIComponent(term)).then(function (data) {
+      if (term) {
+        var n = data.results.length;
+        res.innerHTML = '<div class="ccp-count">' + n + ' result' + (n === 1 ? '' : 's') + ' for "' + esc(term) + '". Click a row to open.</div>' +
+          (n ? table(data.results, false) : '<div class="ccp-empty">No customer matches "' + esc(term) + '" within your scope.</div>');
+      } else {
+        res.innerHTML = '<div class="ccp-count">Your work queue. Search above to look up a specific customer.</div>' +
+          '<div class="ccp-sec-h">Accounts pending closure (' + data.queue.length + ')</div>' +
+          (data.queue.length ? table(data.queue, true) : '<div class="ccp-empty">No accounts pending action.</div>');
+      }
+    }).catch(function (e) { res.innerHTML = '<div class="ccp-err">' + esc(e.message) + '</div>'; });
+  }
+
+  // ---------- customer detail ----------
+
+  function detailPage(id) {
+    mount('<a class="ccp-back" href="' + esc(CFG.BASE_PATH) + '" data-nav="">← Back to search</a><div id="ccp-detail"><div class="ccp-loading">Loading…</div></div>');
+    var box = document.getElementById('ccp-detail');
+    api('GET', '/users/' + encodeURIComponent(id)).then(function (data) {
+      var u = data.user; var am = u.app_metadata || {};
+      function row(k, v) { return '<dt>' + k + '</dt><dd>' + v + '</dd>'; }
+      var badges = (u.blocked ? '<span class="ccp-badge warn">Blocked</span>' : '<span class="ccp-badge ok">Active</span>') +
+        (u.email_verified ? '<span class="ccp-badge ok">Email verified</span>' : '<span class="ccp-badge warn">Email unverified</span>') +
+        (am.user_status === 'closure_requested' ? '<span class="ccp-badge warn">Closure requested</span>' : '');
+      box.innerHTML = '<div class="ccp-card">' +
+        '<div class="ccp-userhead"><div class="ccp-avatar">' + esc(initials(u.name, u.email)) + '</div>' +
+        '<div><div class="ccp-uh-name">' + dash(u.name) + '</div><div class="ccp-uh-email">' + esc(u.email || '') + '</div>' +
+        '<div class="ccp-badges">' + badges + '</div></div></div>' +
+        '<div class="ccp-section"><div class="ccp-sec-h">Identity</div><dl class="ccp-dl">' +
+          row('User ID', '<span class="ccp-mut">' + esc(u.user_id) + '</span>') +
+          row('Given name', dash(u.given_name)) +
+          row('Family name', dash(u.family_name)) +
+          row('Phone', dash(am.phone)) +
+        '</dl></div>' +
+        '<div class="ccp-section"><div class="ccp-sec-h">Application access</div><dl class="ccp-dl">' +
+          row('Apps', pills(am.appAccess, 'alt')) +
+          row('Loyalty card', dash(am.loyaltyCard)) +
+          (am.recharge ? row('Recharge tariff', dash(am.recharge.tariff)) : '') +
+          (am.fleet ? row('Fleet ID', dash(am.fleet.fleetId)) + row('Fleet vehicles', dash(am.fleet.vehicles)) : '') +
+        '</dl></div>' +
+        '<div class="ccp-section"><div class="ccp-sec-h">Activity</div><dl class="ccp-dl">' +
+          row('Last login', u.last_login ? esc(fmtDate(u.last_login)) : '<span class="ccp-mut">never</span>') +
+          row('Total logins', u.logins_count != null ? esc(u.logins_count) : '<span class="ccp-mut">0</span>') +
+          row('Created', dash(fmtDate(u.created_at))) +
+        '</dl></div></div>';
+    }).catch(function (e) { box.innerHTML = '<div class="ccp-err">' + esc(e.message) + '</div>'; });
+  }
+
+  render();
+})();

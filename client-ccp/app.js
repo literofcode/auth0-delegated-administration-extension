@@ -107,9 +107,11 @@
 
   // ---------- routing ----------
   // Routes are relative to the extension's base path:
-  //   ''             search and work queue (?q=term)
-  //   'users/<id>'   customer detail
-  //   'login'        sign-in callback
+  //   ''                     search and work queue (?q=term)
+  //   'users/<id>'           customer detail
+  //   'users/<id>/recharge'  Recharge profile
+  //   'users/<id>/fleet'     Fleet profile
+  //   'login'                sign-in callback
 
   function currentRoute() {
     var p = window.location.pathname;
@@ -140,6 +142,8 @@
       var path = route.split('?')[0];
       var m = /^users\/([^/]+)$/.exec(path);
       if (m) return detailPage(decodeURIComponent(m[1]));
+      var p = /^users\/([^/]+)\/(recharge|fleet)$/.exec(path);
+      if (p) return profilePage(decodeURIComponent(p[1]), PROFILES[p[2]]);
       return searchPage(new URLSearchParams(route.split('?')[1] || '').get('q') || '');
     }).catch(function (e) {
       if (e.status === 403) return showError('This account isn\'t set up as a CCP user. Sign in with a CCP user account.', true);
@@ -220,12 +224,64 @@
 
   // ---------- customer detail ----------
 
+  // ---------- forms ----------
+
+  var LABELS = {
+    given_name: 'given name', family_name: 'family name', name: 'name', email: 'email address',
+    email_verified: 'email verification', 'app_metadata.recharge': 'tariff', 'app_metadata.fleet': 'fleet ID'
+  };
+
+  function input(name, label, value, opts) {
+    opts = opts || {};
+    return '<label class="ccp-field"><span>' + esc(label) + (opts.required ? ' <i>*</i>' : '') + '</span>' +
+      '<input class="ccp-input" name="' + name + '" type="' + (opts.type || 'text') + '" value="' + esc(value || '') + '"' +
+      (opts.required ? ' required' : '') + ' maxlength="' + (opts.max || 150) + '" autocomplete="off"></label>';
+  }
+
+  // Submit a form's fields with PATCH. The notice says "Saved" only after the
+  // server has read the account back and confirmed every change.
+  function wireSave(form, path, onSaved) {
+    var note = form.querySelector('.ccp-note');
+    var btn = form.querySelector('button[type=submit]');
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var body = {};
+      Array.prototype.forEach.call(form.elements, function (el) { if (el.name) body[el.name] = el.value; });
+      btn.disabled = true; note.className = 'ccp-note'; note.textContent = 'Saving…';
+      api('PATCH', path, body).then(function (data) {
+        btn.disabled = false;
+        var what = data.changed.filter(function (k) { return k !== 'name' && k !== 'email_verified'; })
+          .map(function (k) { return LABELS[k] || k; });
+        note.className = 'ccp-note ok';
+        note.textContent = data.changed.length ? 'Saved. Updated ' + what.join(', ') + '.' : 'Nothing to save. The account already has these details.';
+        if (onSaved) onSaved(data.user);
+      }).catch(function (err) {
+        btn.disabled = false; note.className = 'ccp-note bad'; note.textContent = err.message;
+      });
+    });
+  }
+
+  function hasApp(u, app) {
+    var am = u.app_metadata || {};
+    return (am.appAccess || []).indexOf(app) !== -1 && agent.apps.indexOf(app) !== -1;
+  }
+
+  // ---------- customer detail ----------
+
   function detailPage(id) {
     mount('<a class="ccp-back" href="' + esc(CFG.BASE_PATH) + '" data-nav="">← Back to search</a><div id="ccp-detail"><div class="ccp-loading">Loading…</div></div>');
     var box = document.getElementById('ccp-detail');
-    api('GET', '/users/' + encodeURIComponent(id)).then(function (data) {
-      var u = data.user; var am = u.app_metadata || {};
+    api('GET', '/users/' + encodeURIComponent(id)).then(function (data) { showDetail(box, data.user); })
+      .catch(function (e) { box.innerHTML = '<div class="ccp-err">' + esc(e.message) + '</div>'; });
+  }
+
+  function showDetail(box, u, notice) {
+    {
+      var am = u.app_metadata || {};
+      var idPath = 'users/' + encodeURIComponent(u.user_id);
       function row(k, v) { return '<dt>' + k + '</dt><dd>' + v + '</dd>'; }
+      var profiles = (hasApp(u, 'shell-recharge') ? '<a class="ccp-btn ghost" href="' + esc(CFG.BASE_PATH + idPath + '/recharge') + '" data-nav="' + esc(idPath + '/recharge') + '">Recharge profile</a>' : '') +
+        (hasApp(u, 'shell-fleet') ? '<a class="ccp-btn ghost" href="' + esc(CFG.BASE_PATH + idPath + '/fleet') + '" data-nav="' + esc(idPath + '/fleet') + '">Fleet profile</a>' : '');
       var badges = (u.blocked ? '<span class="ccp-badge warn">Blocked</span>' : '<span class="ccp-badge ok">Active</span>') +
         (u.email_verified ? '<span class="ccp-badge ok">Email verified</span>' : '<span class="ccp-badge warn">Email unverified</span>') +
         (am.user_status === 'closure_requested' ? '<span class="ccp-badge warn">Closure requested</span>' : '');
@@ -233,7 +289,16 @@
         '<div class="ccp-userhead"><div class="ccp-avatar">' + esc(initials(u.name, u.email)) + '</div>' +
         '<div><div class="ccp-uh-name">' + dash(u.name) + '</div><div class="ccp-uh-email">' + esc(u.email || '') + '</div>' +
         '<div class="ccp-badges">' + badges + '</div></div></div>' +
-        '<div class="ccp-section"><div class="ccp-sec-h">Identity</div><dl class="ccp-dl">' +
+        '<div class="ccp-section"><div class="ccp-sec-h">Identity <button type="button" class="ccp-link" id="ccp-edit">Edit details</button></div>' +
+        '<form class="ccp-form" id="ccp-edit-form" hidden>' +
+          '<div class="ccp-grid">' +
+            input('given_name', 'Given name', u.given_name, { required: true }) +
+            input('family_name', 'Family name', u.family_name, { required: true }) +
+            input('email', 'Email address', u.email, { required: true, type: 'email', max: 254 }) +
+          '</div>' +
+          '<div class="ccp-actions"><button type="submit" class="ccp-btn">Save details</button>' +
+          '<button type="button" class="ccp-btn ghost" id="ccp-edit-cancel">Cancel</button><span class="ccp-note"></span></div>' +
+        '</form><dl class="ccp-dl" id="ccp-identity">' +
           row('User ID', '<span class="ccp-mut">' + esc(u.user_id) + '</span>') +
           row('Given name', dash(u.given_name)) +
           row('Family name', dash(u.family_name)) +
@@ -249,7 +314,71 @@
           row('Last login', u.last_login ? esc(fmtDate(u.last_login)) : '<span class="ccp-mut">never</span>') +
           row('Total logins', u.logins_count != null ? esc(u.logins_count) : '<span class="ccp-mut">0</span>') +
           row('Created', dash(fmtDate(u.created_at))) +
-        '</dl></div></div>';
+        '</dl></div>' +
+        (profiles ? '<div class="ccp-section ccp-actions">' + profiles + '</div>' : '') +
+        '</div>';
+
+      var form = document.getElementById('ccp-edit-form');
+      var dl = document.getElementById('ccp-identity');
+      var edit = document.getElementById('ccp-edit');
+      function editing(on) { form.hidden = !on; dl.hidden = on; edit.hidden = on; if (on) form.elements.given_name.focus(); }
+      edit.addEventListener('click', function () { editing(true); });
+      document.getElementById('ccp-edit-cancel').addEventListener('click', function () { editing(false); });
+      wireSave(form, '/users/' + encodeURIComponent(u.user_id), function (saved) {
+        // Redraw from the record the server read back, keeping the notice.
+        var msg = form.querySelector('.ccp-note').textContent;
+        showDetail(box, saved, msg);
+      });
+      if (notice) {
+        var n = document.createElement('div'); n.className = 'ccp-note ok ccp-banner'; n.textContent = notice;
+        box.insertBefore(n, box.firstChild);
+      }
+    }
+  }
+
+  // ---------- Recharge and Fleet profiles ----------
+
+  var PROFILES = {
+    recharge: {
+      app: 'shell-recharge', title: 'Recharge profile', path: 'recharge',
+      field: 'tariff', label: 'Tariff', value: function (am) { return (am.recharge || {}).tariff; },
+      extra: function () { return ''; }
+    },
+    fleet: {
+      app: 'shell-fleet', title: 'Fleet profile', path: 'fleet',
+      field: 'fleetId', label: 'Fleet ID', value: function (am) { return (am.fleet || {}).fleetId; },
+      extra: function (am) {
+        var v = (am.fleet || {}).vehicles;
+        return '<dl class="ccp-dl"><dt>Vehicles</dt><dd>' + dash(Array.isArray(v) ? v.join(', ') : v) + '</dd></dl>';
+      }
+    }
+  };
+
+  function profilePage(id, prof) {
+    var idPath = 'users/' + encodeURIComponent(id);
+    mount('<a class="ccp-back" href="' + esc(CFG.BASE_PATH + idPath) + '" data-nav="' + esc(idPath) + '">← Back to customer</a><div id="ccp-detail"><div class="ccp-loading">Loading…</div></div>');
+    var box = document.getElementById('ccp-detail');
+    api('GET', '/users/' + encodeURIComponent(id)).then(function (data) {
+      var u = data.user;
+      if (!hasApp(u, prof.app)) { box.innerHTML = '<div class="ccp-err">This customer has no ' + esc(prof.title) + ' in your scope.</div>'; return; }
+      draw(u);
+      function draw(user, notice) {
+        var am = user.app_metadata || {};
+        box.innerHTML = '<div class="ccp-card">' +
+          '<div class="ccp-userhead"><div class="ccp-avatar">' + esc(initials(user.name, user.email)) + '</div>' +
+          '<div><div class="ccp-uh-name">' + esc(prof.title) + '</div><div class="ccp-uh-email">' + dash(user.name) + ' · ' + esc(user.email || '') + '</div></div></div>' +
+          '<form class="ccp-form ccp-section" id="ccp-prof-form"><div class="ccp-grid">' +
+            input('given_name', 'Given name', user.given_name, { required: true }) +
+            input('family_name', 'Family name', user.family_name, { required: true }) +
+            input(prof.field, prof.label, prof.value(am), { max: 100 }) +
+          '</div>' + prof.extra(am) +
+          '<div class="ccp-actions"><button type="submit" class="ccp-btn">Save ' + esc(prof.title.toLowerCase()) + '</button><span class="ccp-note' + (notice ? ' ok' : '') + '">' + esc(notice || '') + '</span></div>' +
+          '</form></div>';
+        var form = document.getElementById('ccp-prof-form');
+        wireSave(form, '/users/' + encodeURIComponent(id) + '/' + prof.path, function (saved) {
+          draw(saved, form.querySelector('.ccp-note').textContent);
+        });
+      }
     }).catch(function (e) { box.innerHTML = '<div class="ccp-err">' + esc(e.message) + '</div>'; });
   }
 

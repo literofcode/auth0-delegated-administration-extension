@@ -11,7 +11,7 @@ import { middlewares } from '../../vendor/auth0-extension-express-tools';
 
 import config from '../lib/config';
 import logger from '../lib/logger';
-import mapi from './mapi';
+import mapi, { uid, MapiError } from './mapi';
 import { loadAgent, loadCustomer, scopeClause, phrase, ScopeError } from './scope';
 
 // The fields the screens use. Raw records are never sent to the browser.
@@ -48,6 +48,88 @@ export const audit = (req, action, customerId, detail) =>
   logger.log('info', `CCP_AUDIT ${JSON.stringify({ action, agent: req.agent.email, agent_id: req.agent.user_id, customer_id: customerId, detail })}`);
 
 const wrap = fn => (req, res, next) => fn(req, res, next).catch(next);
+
+// ---------- profile edits ----------
+
+const RECHARGE = 'shell-recharge';
+const FLEET = 'shell-fleet';
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const appMeta = u => u.app_metadata || {};
+
+// A trimmed string field from the form. Required fields can't be blank.
+const field = (body, key, max, required) => {
+  const raw = body && body[key];
+  if (raw !== undefined && raw !== null && typeof raw !== 'string') throw new ScopeError(400, `${key} must be text.`);
+  const v = String(raw || '').trim();
+  if (required && !v) throw new ScopeError(400, 'Fill in every required field.');
+  if (v.length > max) throw new ScopeError(400, `${key} is too long.`);
+  return v;
+};
+
+export const names = body => {
+  const given = field(body, 'given_name', 150, true);
+  const family = field(body, 'family_name', 150, true);
+  return { given_name: given, family_name: family, name: `${given} ${family}` };
+};
+
+// The Recharge and Fleet forms apply only to customers of that application,
+// and only for a CCP user who administers it.
+export const requireApp = (agent, customer, app) => {
+  const has = Array.isArray(appMeta(customer).appAccess) && appMeta(customer).appAccess.includes(app);
+  if (!has || !agent.apps.includes(app)) throw new ScopeError(404, 'This customer has no profile for that application in your scope.');
+};
+
+const same = (a, b) => JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b);
+
+// The top-level and app_metadata keys in `want` that differ from the record.
+const differences = (record, want) => {
+  const out = [];
+  Object.keys(want).forEach((k) => {
+    if (k === 'app_metadata') {
+      Object.keys(want.app_metadata).forEach((m) => {
+        if (!same(appMeta(record)[m], want.app_metadata[m])) out.push(`app_metadata.${m}`);
+      });
+    } else if (!same(record[k], want[k])) out.push(k);
+  });
+  return out;
+};
+
+// Send only what changed, then read the record back by id and check every
+// change took. The screen says "Saved" only when this returns.
+export const save = async (req, customer, action, want) => {
+  const changed = differences(customer, want);
+  if (!changed.length) return { user: view(customer), changed };
+
+  const patch = {};
+  changed.forEach((k) => {
+    if (k.indexOf('app_metadata.') === 0) {
+      patch.app_metadata = patch.app_metadata || {};
+      patch.app_metadata[k.slice(13)] = want.app_metadata[k.slice(13)];
+    } else patch[k] = want[k];
+  });
+  // A new email address resets email_verified unless it's sent with it.
+  if (patch.email && want.email_verified !== undefined) patch.email_verified = want.email_verified;
+
+  try {
+    await mapi('PATCH', `/users/${uid(customer.user_id)}`, { body: patch });
+  } catch (e) {
+    if (e instanceof MapiError && e.status === 400) {
+      const msg = (e.body && e.body.message) || '';
+      if (/already exists/i.test(msg)) throw new ScopeError(409, 'That email address is already used by another account.');
+      throw new ScopeError(400, `The change was refused: ${msg || 'invalid value'}`);
+    }
+    throw e;
+  }
+
+  const after = await mapi('GET', `/users/${uid(customer.user_id)}`);
+  const notApplied = differences(after, patch);
+  audit(req, action, customer.user_id, { changed, confirmed: notApplied.length === 0 });
+  if (notApplied.length) {
+    logger.log('error', `CCP save not confirmed for ${customer.user_id}: ${notApplied.join(', ')}`);
+    throw new ScopeError(502, 'The change was sent but did not show on the account. Reload and check before trying again.');
+  }
+  return { user: view(after), changed };
+};
 
 export default () => {
   const api = Router();
@@ -106,6 +188,42 @@ export default () => {
   api.get('/users/:id', wrap(async (req, res) => {
     const customer = await loadCustomer(req.agent, req.params.id);
     res.json({ user: view(customer) });
+  }));
+
+  // Profile edits. As in the proof of concept, the customer's details form
+  // saves names and email, and the Recharge and Fleet profile forms save
+  // names plus their own application's field.
+  api.patch('/users/:id', wrap(async (req, res) => {
+    const customer = await loadCustomer(req.agent, req.params.id);
+    const want = names(req.body);
+    want.email = field(req.body, 'email', 254, true).toLowerCase();
+    if (!EMAIL.test(want.email)) throw new ScopeError(400, 'Enter a valid email address.');
+    if (want.email !== customer.email) {
+      // The proof of concept marks a changed address as verified. The CCP
+      // user has confirmed it with the customer.
+      want.email_verified = true;
+    }
+    res.json(await save(req, customer, 'update_details', want));
+  }));
+
+  api.patch('/users/:id/recharge', wrap(async (req, res) => {
+    const customer = await loadCustomer(req.agent, req.params.id);
+    requireApp(req.agent, customer, RECHARGE);
+    const want = names(req.body);
+    const current = appMeta(customer).recharge || {};
+    want.app_metadata = { recharge: { ...current, tariff: field(req.body, 'tariff', 100, false) } };
+    res.json(await save(req, customer, 'update_recharge_profile', want));
+  }));
+
+  api.patch('/users/:id/fleet', wrap(async (req, res) => {
+    const customer = await loadCustomer(req.agent, req.params.id);
+    requireApp(req.agent, customer, FLEET);
+    const want = names(req.body);
+    // app_metadata merges one level deep, so the whole fleet object is sent,
+    // carrying over vehicles and anything else already in it.
+    const current = appMeta(customer).fleet || {};
+    want.app_metadata = { fleet: { ...current, fleetId: field(req.body, 'fleetId', 100, false) } };
+    res.json(await save(req, customer, 'update_fleet_profile', want));
   }));
 
   // Errors: scope refusals keep their status; anything else is a 500 with a

@@ -2,6 +2,7 @@
   "title": "CCP DAE fork test",
   "name": "ccp-dae-fork-test",
   "version": "5.0.8",
+  "runtime": "node22",
   "author": "auth0",
   "useHashName": false,
   "description": "This extension allows non-dashboard administrators to manage (a subset of) users.",

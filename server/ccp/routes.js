@@ -49,6 +49,11 @@ export const audit = (req, action, customerId, detail) =>
 
 const wrap = fn => (req, res, next) => fn(req, res, next).catch(next);
 
+// Status for "the action was sent but the result check failed". Not a 5xx:
+// the webtask gateway replaces the body of a 502, so the screen would lose
+// the message.
+const NOT_APPLIED = 409;
+
 // ---------- profile edits ----------
 
 const RECHARGE = 'shell-recharge';
@@ -126,7 +131,7 @@ export const save = async (req, customer, action, want) => {
   audit(req, action, customer.user_id, { changed, confirmed: notApplied.length === 0 });
   if (notApplied.length) {
     logger.log('error', `CCP save not confirmed for ${customer.user_id}: ${notApplied.join(', ')}`);
-    throw new ScopeError(502, 'The change was sent but did not show on the account. Reload and check before trying again.');
+    throw new ScopeError(NOT_APPLIED, 'The change was sent but did not show on the account. Reload and check before trying again.');
   }
   return { user: view(after), changed };
 };
@@ -172,14 +177,16 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 export const ACTIONS = {
   // The proof of concept created a password-change ticket, which returns a
-  // link and emails nobody. This sends the customer the reset email.
+  // link and emails nobody. This asks Auth0 to email the customer. The
+  // endpoint confirms the request, not delivery: a refused address shows
+  // only in the tenant logs, so the message says no more than that.
   reset_password: async (req, customer) => {
     const clientId = config('CUSTOMER_CLIENT_ID');
     if (!clientId) throw new ScopeError(400, 'Reset password isn\'t set up. The extension needs the customer application\'s client ID.');
     if (!customer.email) throw new ScopeError(400, 'This customer has no email address.');
     await authApi('/dbconnections/change_password', { client_id: clientId, email: customer.email, connection: customerConnection() });
-    audit(req, 'reset_password', customer.user_id, { emailed: true });
-    return { user: view(customer), message: `Password reset email sent to ${customer.email}.` };
+    audit(req, 'reset_password', customer.user_id, { requested: true });
+    return { user: view(customer), message: `Auth0 accepted the request and is emailing a password reset link to ${customer.email}.` };
   },
 
   resend_verification: async (req, customer) => {
@@ -193,10 +200,10 @@ export const ACTIONS = {
       job = await mapi('GET', `/jobs/${uid(job.id)}`); // eslint-disable-line no-await-in-loop
     }
     audit(req, 'resend_verification', customer.user_id, { job: job.id, status: job.status });
-    if (job.status === 'failed') throw new ScopeError(502, 'Auth0 couldn\'t send the verification email. Try again later.');
+    if (job.status === 'failed') throw new ScopeError(NOT_APPLIED, `Auth0 couldn't send the verification email to ${customer.email}. The tenant logs give the reason.`);
     return {
       user: view(customer),
-      message: job.status === 'completed' ? `Verification email sent to ${customer.email}.` : `Verification email queued for ${customer.email}.`
+      message: job.status === 'completed' ? `Verification email sent to ${customer.email}.` : `Verification email queued for ${customer.email}. Auth0 hasn't confirmed it yet.`
     };
   },
 
@@ -206,7 +213,7 @@ export const ACTIONS = {
     await mapi('DELETE', `/users/${uid(customer.user_id)}/authentication-methods`);
     const after = await mfaFactors(customer.user_id);
     audit(req, 'reset_mfa', customer.user_id, { removed: before.map(m => m.type), confirmed: after.length === 0 });
-    if (after.length) throw new ScopeError(502, 'Some MFA factors are still enrolled. Reload and check before trying again.');
+    if (after.length) throw new ScopeError(NOT_APPLIED, 'Some MFA factors are still enrolled. Reload and check before trying again.');
     return { user: view(customer), message: `Removed ${plural(before.length, 'MFA factor')}. The customer enrols again when MFA is next required.` };
   },
 

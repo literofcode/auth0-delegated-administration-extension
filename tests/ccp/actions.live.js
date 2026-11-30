@@ -91,7 +91,7 @@ const KEYS = ['require_mfa', 'loyaltyCard', 'user_status', 'closure_reason'];
     // Reset password.
     if (customerClientId) {
       r = await run('reset_password');
-      check('reset password sends the email', /sent to/.test(r.message), r.message);
+      check('reset password request accepted', /accepted/.test(r.message), r.message);
     } else {
       status = 0;
       try { await run('reset_password'); } catch (e) { status = e.status; }

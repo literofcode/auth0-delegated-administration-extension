@@ -99,7 +99,10 @@
     }).then(function (res) {
       if (res.status === 401) { var s = store(); if (s) s.removeItem(TOKEN_KEY); login(currentRoute()); return new Promise(function () {}); }
       return res.json().catch(function () { return {}; }).then(function (data) {
-        if (!res.ok) { var err = new Error(data.error || ('Request failed (' + res.status + ')')); err.status = res.status; throw err; }
+        if (!res.ok) {
+          var err = new Error(data.error || ('Something went wrong (' + res.status + '). Reload and check the account before trying again.'));
+          err.status = res.status; throw err;
+        }
         return data;
       });
     });

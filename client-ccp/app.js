@@ -268,71 +268,147 @@
 
   // ---------- customer detail ----------
 
+  var closureReasons = ['Agent-initiated closure'];
+
   function detailPage(id) {
     mount('<a class="ccp-back" href="' + esc(CFG.BASE_PATH) + '" data-nav="">← Back to search</a><div id="ccp-detail"><div class="ccp-loading">Loading…</div></div>');
     var box = document.getElementById('ccp-detail');
-    api('GET', '/users/' + encodeURIComponent(id)).then(function (data) { showDetail(box, data.user); })
-      .catch(function (e) { box.innerHTML = '<div class="ccp-err">' + esc(e.message) + '</div>'; });
+    api('GET', '/users/' + encodeURIComponent(id)).then(function (data) {
+      if (data.closureReasons) closureReasons = data.closureReasons;
+      showDetail(box, data.user);
+    }).catch(function (e) { box.innerHTML = '<div class="ccp-err">' + esc(e.message) + '</div>'; });
   }
 
-  function showDetail(box, u, notice) {
-    {
-      var am = u.app_metadata || {};
-      var idPath = 'users/' + encodeURIComponent(u.user_id);
-      function row(k, v) { return '<dt>' + k + '</dt><dd>' + v + '</dd>'; }
-      var profiles = (hasApp(u, 'shell-recharge') ? '<a class="ccp-btn ghost" href="' + esc(CFG.BASE_PATH + idPath + '/recharge') + '" data-nav="' + esc(idPath + '/recharge') + '">Recharge profile</a>' : '') +
-        (hasApp(u, 'shell-fleet') ? '<a class="ccp-btn ghost" href="' + esc(CFG.BASE_PATH + idPath + '/fleet') + '" data-nav="' + esc(idPath + '/fleet') + '">Fleet profile</a>' : '');
-      var badges = (u.blocked ? '<span class="ccp-badge warn">Blocked</span>' : '<span class="ccp-badge ok">Active</span>') +
-        (u.email_verified ? '<span class="ccp-badge ok">Email verified</span>' : '<span class="ccp-badge warn">Email unverified</span>') +
-        (am.user_status === 'closure_requested' ? '<span class="ccp-badge warn">Closure requested</span>' : '');
-      box.innerHTML = '<div class="ccp-card">' +
-        '<div class="ccp-userhead"><div class="ccp-avatar">' + esc(initials(u.name, u.email)) + '</div>' +
-        '<div><div class="ccp-uh-name">' + dash(u.name) + '</div><div class="ccp-uh-email">' + esc(u.email || '') + '</div>' +
-        '<div class="ccp-badges">' + badges + '</div></div></div>' +
-        '<div class="ccp-section"><div class="ccp-sec-h">Identity <button type="button" class="ccp-link" id="ccp-edit">Edit details</button></div>' +
-        '<form class="ccp-form" id="ccp-edit-form" hidden>' +
-          '<div class="ccp-grid">' +
-            input('given_name', 'Given name', u.given_name, { required: true }) +
-            input('family_name', 'Family name', u.family_name, { required: true }) +
-            input('email', 'Email address', u.email, { required: true, type: 'email', max: 254 }) +
-          '</div>' +
-          '<div class="ccp-actions"><button type="submit" class="ccp-btn">Save details</button>' +
-          '<button type="button" class="ccp-btn ghost" id="ccp-edit-cancel">Cancel</button><span class="ccp-note"></span></div>' +
-        '</form><dl class="ccp-dl" id="ccp-identity">' +
-          row('User ID', '<span class="ccp-mut">' + esc(u.user_id) + '</span>') +
-          row('Given name', dash(u.given_name)) +
-          row('Family name', dash(u.family_name)) +
-          row('Phone', dash(am.phone)) +
-        '</dl></div>' +
-        '<div class="ccp-section"><div class="ccp-sec-h">Application access</div><dl class="ccp-dl">' +
-          row('Apps', pills(am.appAccess, 'alt')) +
-          row('Loyalty card', dash(am.loyaltyCard)) +
-          (am.recharge ? row('Recharge tariff', dash(am.recharge.tariff)) : '') +
-          (am.fleet ? row('Fleet ID', dash(am.fleet.fleetId)) + row('Fleet vehicles', dash(am.fleet.vehicles)) : '') +
-        '</dl></div>' +
-        '<div class="ccp-section"><div class="ccp-sec-h">Activity</div><dl class="ccp-dl">' +
-          row('Last login', u.last_login ? esc(fmtDate(u.last_login)) : '<span class="ccp-mut">never</span>') +
-          row('Total logins', u.logins_count != null ? esc(u.logins_count) : '<span class="ccp-mut">0</span>') +
-          row('Created', dash(fmtDate(u.created_at))) +
-        '</dl></div>' +
-        (profiles ? '<div class="ccp-section ccp-actions">' + profiles + '</div>' : '') +
-        '</div>';
+  var FACTOR_NAMES = {
+    totp: 'Authenticator app', phone: 'Phone', email: 'Email', push: 'Guardian push',
+    'webauthn-roaming': 'Security key', 'webauthn-platform': 'Device biometrics', 'recovery-code': 'Recovery code'
+  };
 
-      var form = document.getElementById('ccp-edit-form');
-      var dl = document.getElementById('ccp-identity');
-      var edit = document.getElementById('ccp-edit');
-      function editing(on) { form.hidden = !on; dl.hidden = on; edit.hidden = on; if (on) form.elements.given_name.focus(); }
-      edit.addEventListener('click', function () { editing(true); });
-      document.getElementById('ccp-edit-cancel').addEventListener('click', function () { editing(false); });
-      wireSave(form, '/users/' + encodeURIComponent(u.user_id), function (saved) {
-        // Redraw from the record the server read back, keeping the notice.
-        var msg = form.querySelector('.ccp-note').textContent;
-        showDetail(box, saved, msg);
+  // The six account actions, as in the proof of concept. Each opens a
+  // confirmation panel, and the result message comes from the server once
+  // it has checked the outcome.
+  var ACTIONS = [
+    { id: 'reset_password', label: 'Reset password', show: function () { return true; },
+      text: function (u) { return 'Email a password reset link to ' + esc(u.email) + '. Their current password keeps working until they choose a new one.'; } },
+    { id: 'resend_verification', label: 'Resend verification', show: function (u) { return !u.email_verified; },
+      text: function (u) { return 'Email a new verification link to ' + esc(u.email) + '.'; } },
+    { id: 'reset_mfa', label: 'Reset MFA', show: function () { return true; },
+      text: function (u) {
+        var n = u.mfa ? u.mfa.length : null;
+        return 'Remove ' + (n == null ? 'every MFA factor' : n === 1 ? 'the 1 MFA factor' : 'all ' + n + ' MFA factors') +
+          ' this customer has enrolled. They enrol again the next time MFA is required.';
+      } },
+    { id: 'require_mfa', label: 'Require MFA', show: function (u) { return !(u.app_metadata || {}).require_mfa; },
+      text: function () { return 'Require this customer to enrol in MFA at their next login.'; } },
+    { id: 'unlink_loyalty', label: 'Unlink loyalty', show: function (u) { return !!(u.app_metadata || {}).loyaltyCard; },
+      text: function (u) { return 'Unlink loyalty card ' + esc(u.app_metadata.loyaltyCard) + ' from this account.'; } },
+    { id: 'close_account', label: 'Close account', danger: true, show: function (u) { return (u.app_metadata || {}).user_status !== 'closure_requested'; },
+      text: function () {
+        return 'Request closure of this account. It joins the work queue of accounts pending closure.' +
+          '<label class="ccp-field ccp-reason"><span>Reason</span><select class="ccp-input" name="reason">' +
+          closureReasons.map(function (r) { return '<option>' + esc(r) + '</option>'; }).join('') + '</select></label>';
+      } }
+  ];
+
+  function showDetail(box, u, notice) {
+    var am = u.app_metadata || {};
+    var idPath = 'users/' + encodeURIComponent(u.user_id);
+    function row(k, v) { return '<dt>' + k + '</dt><dd>' + v + '</dd>'; }
+    var profiles = (hasApp(u, 'shell-recharge') ? '<a class="ccp-btn ghost" href="' + esc(CFG.BASE_PATH + idPath + '/recharge') + '" data-nav="' + esc(idPath + '/recharge') + '">Recharge profile</a>' : '') +
+      (hasApp(u, 'shell-fleet') ? '<a class="ccp-btn ghost" href="' + esc(CFG.BASE_PATH + idPath + '/fleet') + '" data-nav="' + esc(idPath + '/fleet') + '">Fleet profile</a>' : '');
+    var badges = (u.blocked ? '<span class="ccp-badge warn">Blocked</span>' : '<span class="ccp-badge ok">Active</span>') +
+      (u.email_verified ? '<span class="ccp-badge ok">Email verified</span>' : '<span class="ccp-badge warn">Email unverified</span>') +
+      (am.require_mfa ? '<span class="ccp-badge ok">MFA required</span>' : '') +
+      (am.user_status === 'closure_requested' ? '<span class="ccp-badge warn">Closure requested</span>' : '');
+    var factors = u.mfa == null ? '<span class="ccp-mut">unavailable</span>'
+      : u.mfa.length ? esc(u.mfa.map(function (m) { return FACTOR_NAMES[m.type] || m.type; }).join(', '))
+      : '<span class="ccp-mut">none enrolled</span>';
+    var buttons = ACTIONS.filter(function (a) { return a.show(u); }).map(function (a) {
+      return '<button type="button" class="ccp-btn ghost' + (a.danger ? ' warn' : '') + '" data-action="' + a.id + '">' + esc(a.label) + '</button>';
+    }).join('');
+
+    box.innerHTML = '<div class="ccp-card">' +
+      '<div class="ccp-userhead"><div class="ccp-avatar">' + esc(initials(u.name, u.email)) + '</div>' +
+      '<div><div class="ccp-uh-name">' + dash(u.name) + '</div><div class="ccp-uh-email">' + esc(u.email || '') + '</div>' +
+      '<div class="ccp-badges">' + badges + '</div></div></div>' +
+      '<div class="ccp-section"><div class="ccp-sec-h">Identity <button type="button" class="ccp-link" id="ccp-edit">Edit details</button></div>' +
+      '<form class="ccp-form" id="ccp-edit-form" hidden>' +
+        '<div class="ccp-grid">' +
+          input('given_name', 'Given name', u.given_name, { required: true }) +
+          input('family_name', 'Family name', u.family_name, { required: true }) +
+          input('email', 'Email address', u.email, { required: true, type: 'email', max: 254 }) +
+        '</div>' +
+        '<div class="ccp-actions"><button type="submit" class="ccp-btn">Save details</button>' +
+        '<button type="button" class="ccp-btn ghost" id="ccp-edit-cancel">Cancel</button><span class="ccp-note"></span></div>' +
+      '</form><dl class="ccp-dl" id="ccp-identity">' +
+        row('User ID', '<span class="ccp-mut">' + esc(u.user_id) + '</span>') +
+        row('Given name', dash(u.given_name)) +
+        row('Family name', dash(u.family_name)) +
+        row('Phone', dash(am.phone)) +
+      '</dl></div>' +
+      '<div class="ccp-section"><div class="ccp-sec-h">Application access</div><dl class="ccp-dl">' +
+        row('Apps', pills(am.appAccess, 'alt')) +
+        row('Loyalty card', dash(am.loyaltyCard)) +
+        (am.recharge ? row('Recharge tariff', dash(am.recharge.tariff)) : '') +
+        (am.fleet ? row('Fleet ID', dash(am.fleet.fleetId)) + row('Fleet vehicles', dash(am.fleet.vehicles)) : '') +
+      '</dl>' + (profiles ? '<div class="ccp-actions ccp-gap">' + profiles + '</div>' : '') + '</div>' +
+      '<div class="ccp-section"><div class="ccp-sec-h">Security</div><dl class="ccp-dl">' +
+        row('MFA factors', factors) +
+        row('MFA required', am.require_mfa ? 'Yes, at next login' : '<span class="ccp-mut">No</span>') +
+        (am.user_status === 'closure_requested' ? row('Closure reason', dash(am.closure_reason)) : '') +
+      '</dl></div>' +
+      '<div class="ccp-section"><div class="ccp-sec-h">Activity</div><dl class="ccp-dl">' +
+        row('Last login', u.last_login ? esc(fmtDate(u.last_login)) : '<span class="ccp-mut">never</span>') +
+        row('Total logins', u.logins_count != null ? esc(u.logins_count) : '<span class="ccp-mut">0</span>') +
+        row('Created', dash(fmtDate(u.created_at))) +
+      '</dl></div>' +
+      '<div class="ccp-section"><div class="ccp-sec-h">Actions</div><div class="ccp-actions">' + buttons + '</div>' +
+      '<form class="ccp-confirm" id="ccp-confirm" hidden></form></div>' +
+      '</div>';
+
+    function clearBanner() { var b = box.querySelector('.ccp-banner'); if (b) b.parentNode.removeChild(b); }
+
+    // Edit details.
+    var form = document.getElementById('ccp-edit-form');
+    var dl = document.getElementById('ccp-identity');
+    var edit = document.getElementById('ccp-edit');
+    function editing(on) { clearBanner(); form.hidden = !on; dl.hidden = on; edit.hidden = on; if (on) form.elements.given_name.focus(); }
+    edit.addEventListener('click', function () { editing(true); });
+    document.getElementById('ccp-edit-cancel').addEventListener('click', function () { editing(false); });
+    wireSave(form, '/users/' + encodeURIComponent(u.user_id), function (saved) {
+      // Redraw from the record the server read back, keeping the notice.
+      saved.mfa = u.mfa;
+      showDetail(box, saved, form.querySelector('.ccp-note').textContent);
+    });
+
+    // Actions.
+    var confirmBox = document.getElementById('ccp-confirm');
+    Array.prototype.forEach.call(box.querySelectorAll('[data-action]'), function (b) {
+      b.addEventListener('click', function () {
+        var a = ACTIONS.filter(function (x) { return x.id === b.getAttribute('data-action'); })[0];
+        clearBanner();
+        confirmBox.hidden = false;
+        confirmBox.innerHTML = '<div class="ccp-confirm-h">' + esc(a.label) + '</div><div>' + a.text(u) + '</div>' +
+          '<div class="ccp-actions"><button type="submit" class="ccp-btn' + (a.danger ? ' danger' : '') + '">' + esc(a.label) + '</button>' +
+          '<button type="button" class="ccp-btn ghost" data-cancel>Cancel</button><span class="ccp-note"></span></div>';
+        confirmBox.querySelector('[data-cancel]').addEventListener('click', function () { confirmBox.hidden = true; confirmBox.innerHTML = ''; });
+        confirmBox.onsubmit = function (e) {
+          e.preventDefault();
+          var go = confirmBox.querySelector('button[type=submit]'); var note = confirmBox.querySelector('.ccp-note');
+          var body = {}; if (confirmBox.elements.reason) body.reason = confirmBox.elements.reason.value;
+          go.disabled = true; note.className = 'ccp-note'; note.textContent = 'Working…';
+          api('POST', '/users/' + encodeURIComponent(u.user_id) + '/actions/' + a.id, body).then(function (data) {
+            showDetail(box, data.user, data.message);
+          }).catch(function (err) { go.disabled = false; note.className = 'ccp-note bad'; note.textContent = err.message; });
+        };
+        var first = confirmBox.querySelector('select, button[type=submit]'); if (first) first.focus();
       });
-      if (notice) {
-        var n = document.createElement('div'); n.className = 'ccp-note ok ccp-banner'; n.textContent = notice;
-        box.insertBefore(n, box.firstChild);
-      }
+    });
+
+    if (notice) {
+      var n = document.createElement('div'); n.className = 'ccp-note ok ccp-banner'; n.setAttribute('role', 'status'); n.textContent = notice;
+      box.insertBefore(n, box.firstChild);
+      window.scrollTo(0, 0);
     }
   }
 

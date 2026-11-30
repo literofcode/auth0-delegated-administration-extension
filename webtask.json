@@ -45,6 +45,10 @@
       "description": "Database connection that holds customer accounts",
       "default": "Username-Password-Authentication",
       "required": true
+    },
+    "CUSTOMER_CLIENT_ID": {
+      "description": "Client ID of a customer application with the customer connection enabled. Password reset and verification emails are sent for it",
+      "required": true
     }
   }
 }

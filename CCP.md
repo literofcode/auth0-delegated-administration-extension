@@ -46,8 +46,22 @@ private `@a0/auth0-extension-ui` package. The CCP screens don't use it.
 2. Go to Extensions, then Create Extension, and enter this repository's URL.
 3. Set the extension client ID to that application's client ID, and set the
    agent and customer connection names.
+4. Set the customer client ID to a customer-facing application that has the
+   customer connection enabled. Reset password and resend verification send
+   their emails for that application.
 
 ## Test
 
-`node tests/ccp/scope.live.js <.env> <agent email>` checks the scope rules
-read-only against a tenant. The `.env` needs an M2M client with `read:users`.
+Each script takes a `.env` with `AUTH0_DOMAIN`, `AUTH0_CLIENT_ID` and
+`AUTH0_CLIENT_SECRET` for an M2M client that stands in for the extension's own.
+Use test data only.
+
+- `node tests/ccp/scope.live.js <.env> <agent email>` checks the scope rules.
+  Read-only. Needs `read:users`.
+- `node tests/ccp/save.live.js <.env> <agent email> <customer email>` changes
+  a customer's names, tariff and fleet ID, checks each save, and puts the
+  values back. Needs `update:users` as well.
+- `node tests/ccp/actions.live.js <.env> <agent email> <customer email> [customer client ID]`
+  runs the six account actions on a customer and puts their app_metadata
+  back. Needs the authentication methods scopes as well. Given a customer
+  client ID, it sends that customer a real password reset email.

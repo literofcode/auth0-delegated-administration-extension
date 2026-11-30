@@ -79,6 +79,16 @@ html, body { margin: 0; background: #f7f7f5; }
 .ccp-note.ok { color: #137333; font-weight: 600; }
 .ccp-note.bad { color: #c5221f; font-weight: 600; }
 .ccp-banner { background: #e6f4ea; border: 1px solid #b7e1c3; border-radius: 8px; padding: 10px 14px; margin: 0 0 12px; }
+.ccp-form .ccp-dl { margin: 2px 0 16px; }
+.ccp-gap { margin: 12px 0 0; }
+.ccp-btn.ghost.warn { color: #c5221f; border-color: #f3b7b3; }
+.ccp-btn.ghost.warn:hover { background: #fce8e6; }
+.ccp-btn.danger { background: #c5221f; color: #fff; }
+.ccp-btn.danger:hover { background: #a91b17; }
+.ccp-confirm { border: 1px solid #f0d36b; background: #fffbea; border-radius: 8px; padding: 14px 16px; margin: 12px 0 0; font-size: 13px; line-height: 1.5; }
+.ccp-confirm-h { font-weight: 700; font-size: 14px; margin: 0 0 4px; }
+.ccp-confirm .ccp-actions { margin: 12px 0 0; }
+.ccp-reason { margin: 10px 0 0; max-width: 20rem; }
 
 @media (max-width: 640px) {
   .ccp { padding: 16px 16px 40px; }

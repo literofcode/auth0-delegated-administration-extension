@@ -12,7 +12,7 @@ import { middlewares } from '../../vendor/auth0-extension-express-tools';
 import config from '../lib/config';
 import logger from '../lib/logger';
 import mapi, { uid, MapiError } from './mapi';
-import { loadAgent, loadCustomer, scopeClause, phrase, ScopeError } from './scope';
+import { loadAgent, loadCustomer, scopeClause, phrase, customerConnection, ScopeError } from './scope';
 
 // The fields the screens use. Raw records are never sent to the browser.
 const view = u => {
@@ -131,6 +131,109 @@ export const save = async (req, customer, action, want) => {
   return { user: view(after), changed };
 };
 
+// ---------- account actions ----------
+// The six actions on the customer detail page. Each returns the customer as
+// it now is and a message the screen shows. A message that says something
+// happened is only returned once the result has been checked.
+
+export const CLOSURE_REASONS = ['Agent-initiated closure', 'Customer requested', 'GDPR erasure request', 'Duplicate account', 'Fraud review'];
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Enrolled MFA factors. The list doesn't normally include the password, but
+// it's filtered out in case it does.
+const mfaFactors = async (id) => {
+  const list = await mapi('GET', `/users/${uid(id)}/authentication-methods`);
+  return (Array.isArray(list) ? list : []).filter(m => m.type !== 'password');
+};
+const factorView = m => ({ type: m.type, name: m.name || '', created_at: m.created_at });
+
+// For the detail screen. A failure here shouldn't hide the customer.
+const factorsForView = async (id) => {
+  try { return (await mfaFactors(id)).map(factorView); } catch (e) {
+    logger.log('error', `CCP could not list MFA factors: ${e.message}`);
+    return null;
+  }
+};
+
+// Authentication API call, for the password reset email.
+const authApi = async (path, body) => {
+  const res = await fetch('https://' + (config('AUTH0_CUSTOM_DOMAIN') || config('AUTH0_DOMAIN')) + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  const text = await res.text();
+  if (!res.ok) throw new MapiError(res.status, text, 'POST', path);
+  return text;
+};
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+export const ACTIONS = {
+  // The proof of concept created a password-change ticket, which returns a
+  // link and emails nobody. This sends the customer the reset email.
+  reset_password: async (req, customer) => {
+    const clientId = config('CUSTOMER_CLIENT_ID');
+    if (!clientId) throw new ScopeError(400, 'Reset password isn\'t set up. The extension needs the customer application\'s client ID.');
+    if (!customer.email) throw new ScopeError(400, 'This customer has no email address.');
+    await authApi('/dbconnections/change_password', { client_id: clientId, email: customer.email, connection: customerConnection() });
+    audit(req, 'reset_password', customer.user_id, { emailed: true });
+    return { user: view(customer), message: `Password reset email sent to ${customer.email}.` };
+  },
+
+  resend_verification: async (req, customer) => {
+    if (customer.email_verified) return { user: view(customer), message: 'This email address is already verified. Nothing sent.' };
+    const body = { user_id: customer.user_id };
+    if (config('CUSTOMER_CLIENT_ID')) body.client_id = config('CUSTOMER_CLIENT_ID');
+    let job = await mapi('POST', '/jobs/verification-email', { body });
+    // The job usually finishes within a second or two.
+    for (let i = 0; i < 4 && job.status === 'pending'; i += 1) {
+      await sleep(750); // eslint-disable-line no-await-in-loop
+      job = await mapi('GET', `/jobs/${uid(job.id)}`); // eslint-disable-line no-await-in-loop
+    }
+    audit(req, 'resend_verification', customer.user_id, { job: job.id, status: job.status });
+    if (job.status === 'failed') throw new ScopeError(502, 'Auth0 couldn\'t send the verification email. Try again later.');
+    return {
+      user: view(customer),
+      message: job.status === 'completed' ? `Verification email sent to ${customer.email}.` : `Verification email queued for ${customer.email}.`
+    };
+  },
+
+  reset_mfa: async (req, customer) => {
+    const before = await mfaFactors(customer.user_id);
+    if (!before.length) return { user: view(customer), message: 'No MFA factors are enrolled. Nothing to reset.' };
+    await mapi('DELETE', `/users/${uid(customer.user_id)}/authentication-methods`);
+    const after = await mfaFactors(customer.user_id);
+    audit(req, 'reset_mfa', customer.user_id, { removed: before.map(m => m.type), confirmed: after.length === 0 });
+    if (after.length) throw new ScopeError(502, 'Some MFA factors are still enrolled. Reload and check before trying again.');
+    return { user: view(customer), message: `Removed ${plural(before.length, 'MFA factor')}. The customer enrols again when MFA is next required.` };
+  },
+
+  // Enforced at login by the "CCP - require MFA enrolment" Action.
+  require_mfa: async (req, customer) => {
+    const r = await save(req, customer, 'require_mfa', { app_metadata: { require_mfa: true } });
+    return { user: r.user, message: r.changed.length ? 'MFA is now required. The customer enrols at their next login.' : 'MFA was already required.' };
+  },
+
+  unlink_loyalty: async (req, customer) => {
+    const card = appMeta(customer).loyaltyCard;
+    if (!card) return { user: view(customer), message: 'No loyalty card is linked. Nothing to unlink.' };
+    const r = await save(req, customer, 'unlink_loyalty', { app_metadata: { loyaltyCard: null } });
+    return { user: r.user, message: `Loyalty card ${card} unlinked.` };
+  },
+
+  close_account: async (req, customer, body) => {
+    const reason = (body && body.reason) || CLOSURE_REASONS[0];
+    if (!CLOSURE_REASONS.includes(reason)) throw new ScopeError(400, 'Choose a reason from the list.');
+    if (appMeta(customer).user_status === 'closure_requested') {
+      return { user: view(customer), message: 'Closure was already requested for this account.' };
+    }
+    const r = await save(req, customer, 'close_account', { app_metadata: { user_status: 'closure_requested', closure_reason: reason } });
+    return { user: r.user, message: 'Closure requested. The account is now in the work queue.' };
+  }
+};
+
 export default () => {
   const api = Router();
 
@@ -187,7 +290,17 @@ export default () => {
 
   api.get('/users/:id', wrap(async (req, res) => {
     const customer = await loadCustomer(req.agent, req.params.id);
-    res.json({ user: view(customer) });
+    const mfa = await factorsForView(customer.user_id);
+    res.json({ user: { ...view(customer), mfa }, closureReasons: CLOSURE_REASONS });
+  }));
+
+  api.post('/users/:id/actions/:action', wrap(async (req, res) => {
+    if (!Object.prototype.hasOwnProperty.call(ACTIONS, req.params.action)) throw new ScopeError(404, 'Unknown action');
+    const customer = await loadCustomer(req.agent, req.params.id);
+    const result = await ACTIONS[req.params.action](req, customer, req.body);
+    const mfa = await factorsForView(customer.user_id);
+    result.user = { ...result.user, mfa };
+    res.json(result);
   }));
 
   // Profile edits. As in the proof of concept, the customer's details form

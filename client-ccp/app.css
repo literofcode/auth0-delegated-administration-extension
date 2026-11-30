@@ -70,6 +70,7 @@ html, body { margin: 0; background: #f7f7f5; }
 .ccp-btn.ghost { background: #fff; border: 1px solid #cfcfcf; color: #1a1a1a; text-decoration: none; display: inline-block; }
 .ccp-btn.ghost:hover { background: #f5f5f5; }
 .ccp-form { margin: 4px 0 0; }
+.ccp-form.ccp-section { margin-top: 16px; }
 .ccp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 12px 14px; margin: 0 0 12px; }
 .ccp-field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: #555; }
 .ccp-field i { color: #c5221f; font-style: normal; }

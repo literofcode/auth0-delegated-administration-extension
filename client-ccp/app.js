@@ -237,11 +237,15 @@
     email_verified: 'email verification', 'app_metadata.recharge': 'tariff', 'app_metadata.fleet': 'fleet ID'
   };
 
+  // The label is tied to its input by id as well as by wrapping, so every
+  // screen reader announces the field's name.
+  var fieldSeq = 0;
   function input(name, label, value, opts) {
     opts = opts || {};
-    return '<label class="ccp-field"><span>' + esc(label) + (opts.required ? ' <i>*</i>' : '') + '</span>' +
-      '<input class="ccp-input" name="' + name + '" type="' + (opts.type || 'text') + '" value="' + esc(value || '') + '"' +
-      (opts.required ? ' required' : '') + ' maxlength="' + (opts.max || 150) + '" autocomplete="off"></label>';
+    var id = 'ccp-f' + (++fieldSeq) + '-' + name.replace(/[^a-z0-9_-]/gi, '-');
+    return '<label class="ccp-field" for="' + id + '"><span>' + esc(label) + (opts.required ? ' <i aria-hidden="true">*</i>' : '') + '</span>' +
+      '<input class="ccp-input" id="' + id + '" name="' + name + '" type="' + (opts.type || 'text') + '" value="' + esc(value || '') + '"' +
+      (opts.required ? ' required aria-required="true"' : '') + ' maxlength="' + (opts.max || 150) + '" autocomplete="off"></label>';
   }
 
   // Submit a form's fields with PATCH. The notice says "Saved" only after the
@@ -303,8 +307,9 @@
         input('family_name', 'Family name', '', { required: true }) +
         input('email', 'Email address', '', { required: true, type: 'email', max: 254 }) +
       '</div>' +
-      '<div class="ccp-field"><span>Application access <i>*</i></span><div class="ccp-checks">' + appBoxes + '</div>' +
-      '<span class="ccp-mut">Only the applications you administer.</span></div>' +
+      '<div class="ccp-field" role="group" aria-labelledby="ccp-apps-h" aria-describedby="ccp-apps-d">' +
+      '<span id="ccp-apps-h">Application access <i aria-hidden="true">*</i></span><div class="ccp-checks">' + appBoxes + '</div>' +
+      '<span class="ccp-mut" id="ccp-apps-d">Only the applications you administer.</span></div>' +
       '<div class="ccp-actions ccp-gap"><button type="submit" class="ccp-btn">Create and send invite</button><span class="ccp-note"></span></div>' +
       '</form></div>');
 
@@ -361,7 +366,7 @@
     { id: 'close_account', label: 'Close account', danger: true, show: function (u) { return (u.app_metadata || {}).user_status !== 'closure_requested'; },
       text: function () {
         return 'Request closure of this account. It joins the work queue of accounts pending closure.' +
-          '<label class="ccp-field ccp-reason"><span>Reason</span><select class="ccp-input" name="reason">' +
+          '<label class="ccp-field ccp-reason" for="ccp-close-reason"><span>Reason</span><select class="ccp-input" id="ccp-close-reason" name="reason">' +
           closureReasons.map(function (r) { return '<option>' + esc(r) + '</option>'; }).join('') + '</select></label>';
       } }
   ];

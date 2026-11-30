@@ -25,6 +25,7 @@ export default () => {
       <% if (assets.customCss) { %><link rel="stylesheet" type="text/css" href="<%= assets.customCss %>" /><% } %>
     </head>
     <body>
+      <div id="fork-banner" style="background:#c4541e;color:#fff;padding:8px 16px;font:600 14px sans-serif">Fork build: CCP DAE fork test, served from a custom extension</div>
       <div id="app"></div>
       <script src="https://cdn.auth0.com/js/auth0/10.3.0/auth0.min.js"></script>
       <script type="text/javascript" src="//cdn.auth0.com/manage/v0.3.1672/js/bundle.js"></script>

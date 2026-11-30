@@ -101,7 +101,7 @@
       return res.json().catch(function () { return {}; }).then(function (data) {
         if (!res.ok) {
           var err = new Error(data.error || ('Something went wrong (' + res.status + '). Reload and check the account before trying again.'));
-          err.status = res.status; throw err;
+          err.status = res.status; err.existing = data.existing; throw err;
         }
         return data;
       });
@@ -114,6 +114,7 @@
   //   'users/<id>'           customer detail
   //   'users/<id>/recharge'  Recharge profile
   //   'users/<id>/fleet'     Fleet profile
+  //   'invite'               invite a customer
   //   'login'                sign-in callback
 
   function currentRoute() {
@@ -147,6 +148,7 @@
       if (m) return detailPage(decodeURIComponent(m[1]));
       var p = /^users\/([^/]+)\/(recharge|fleet)$/.exec(path);
       if (p) return profilePage(decodeURIComponent(p[1]), PROFILES[p[2]]);
+      if (path === 'invite') return invitePage();
       return searchPage(new URLSearchParams(route.split('?')[1] || '').get('q') || '');
     }).catch(function (e) {
       if (e.status === 403) return showError('This account isn\'t set up as a CCP user. Sign in with a CCP user account.', true);
@@ -202,7 +204,8 @@
       '<span class="lbl" style="margin-left:6px">Administering</span> ' + pills(agent.apps) +
       '<span class="brk"></span><span class="ccp-mut">Look up a customer by their email address or phone number. Results are scoped to these applications.</span></div>' +
       '<form class="ccp-searchbar" id="ccp-search"><input id="ccp-q" class="ccp-input" type="text" autocomplete="off" placeholder="Look up a customer by email address or phone number" value="' + esc(term) + '">' +
-      '<button type="submit" class="ccp-btn">Search</button></form>' +
+      '<button type="submit" class="ccp-btn">Search</button>' +
+      '<a class="ccp-btn ghost" href="' + esc(CFG.BASE_PATH + 'invite') + '" data-nav="invite">Invite a customer</a></form>' +
       '<div id="ccp-results"><div class="ccp-loading">Loading…</div></div>');
 
     document.getElementById('ccp-search').addEventListener('submit', function (e) {
@@ -276,10 +279,60 @@
   function detailPage(id) {
     mount('<a class="ccp-back" href="' + esc(CFG.BASE_PATH) + '" data-nav="">← Back to search</a><div id="ccp-detail"><div class="ccp-loading">Loading…</div></div>');
     var box = document.getElementById('ccp-detail');
+    var notice = flash; flash = null;
     api('GET', '/users/' + encodeURIComponent(id)).then(function (data) {
       if (data.closureReasons) closureReasons = data.closureReasons;
-      showDetail(box, data.user);
+      showDetail(box, data.user, notice);
     }).catch(function (e) { box.innerHTML = '<div class="ccp-err">' + esc(e.message) + '</div>'; });
+  }
+
+  // A message to show on the next screen, such as an invite's result.
+  var flash = null;
+
+  // ---------- invite ----------
+
+  function invitePage() {
+    var appBoxes = agent.apps.map(function (a) {
+      return '<label class="ccp-check"><input type="checkbox" name="apps" value="' + esc(a) + '"> ' + esc(a) + '</label>';
+    }).join('');
+    mount('<a class="ccp-back" href="' + esc(CFG.BASE_PATH) + '" data-nav="">← Back to search</a>' +
+      '<div class="ccp-card"><div class="ccp-uh-name">Invite a customer</div>' +
+      '<div class="ccp-uh-email">Creates the account and emails the customer a link to set their own password.</div>' +
+      '<form class="ccp-form ccp-section" id="ccp-invite"><div class="ccp-grid">' +
+        input('given_name', 'Given name', '', { required: true }) +
+        input('family_name', 'Family name', '', { required: true }) +
+        input('email', 'Email address', '', { required: true, type: 'email', max: 254 }) +
+      '</div>' +
+      '<div class="ccp-field"><span>Application access <i>*</i></span><div class="ccp-checks">' + appBoxes + '</div>' +
+      '<span class="ccp-mut">Only the applications you administer.</span></div>' +
+      '<div class="ccp-actions ccp-gap"><button type="submit" class="ccp-btn">Create and send invite</button><span class="ccp-note"></span></div>' +
+      '</form></div>');
+
+    var form = document.getElementById('ccp-invite');
+    form.elements.given_name.focus();
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var note = form.querySelector('.ccp-note'); var btn = form.querySelector('button[type=submit]');
+      var apps = Array.prototype.filter.call(form.querySelectorAll('input[name=apps]'), function (c) { return c.checked; })
+        .map(function (c) { return c.value; });
+      if (!apps.length) { note.className = 'ccp-note bad'; note.textContent = 'Choose at least one application.'; return; }
+      btn.disabled = true; note.className = 'ccp-note'; note.textContent = 'Creating the account…';
+      api('POST', '/invite', {
+        given_name: form.elements.given_name.value, family_name: form.elements.family_name.value,
+        email: form.elements.email.value, apps: apps
+      }).then(function (data) {
+        flash = data.message;
+        navigate('users/' + encodeURIComponent(data.user.user_id));
+      }).catch(function (err) {
+        btn.disabled = false; note.className = 'ccp-note bad'; note.textContent = err.message;
+        if (err.existing) {
+          var a = document.createElement('a'); a.className = 'ccp-link'; a.textContent = 'Open their account';
+          a.href = CFG.BASE_PATH + 'users/' + encodeURIComponent(err.existing);
+          a.setAttribute('data-nav', 'users/' + encodeURIComponent(err.existing));
+          note.appendChild(document.createTextNode(' ')); note.appendChild(a);
+        }
+      });
+    });
   }
 
   var FACTOR_NAMES = {

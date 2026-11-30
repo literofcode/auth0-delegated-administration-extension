@@ -89,6 +89,10 @@ html, body { margin: 0; background: #f7f7f5; }
 .ccp-confirm-h { font-weight: 700; font-size: 14px; margin: 0 0 4px; }
 .ccp-confirm .ccp-actions { margin: 12px 0 0; }
 .ccp-reason { margin: 10px 0 0; max-width: 20rem; }
+.ccp-checks { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 4px 0; }
+.ccp-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #1a1a1a; cursor: pointer; }
+.ccp-check input { width: 16px; height: 16px; accent-color: #DA291C; }
+.ccp-searchbar .ccp-btn.ghost { white-space: nowrap; }
 
 @media (max-width: 640px) {
   .ccp { padding: 16px 16px 40px; }

@@ -65,3 +65,6 @@ Use test data only.
   runs the six account actions on a customer and puts their app_metadata
   back. Needs the authentication methods scopes as well. Given a customer
   client ID, it sends that customer a real password reset email.
+- `node tests/ccp/invite.live.js <.env> <agent email> <customer client ID>`
+  invites a new test customer at an example.com address, checks the account
+  and the refusals, then deletes it. Needs `create:users` and `delete:users`.

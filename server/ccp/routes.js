@@ -6,6 +6,7 @@
 //   2. is resolved to a CCP user by loadAgent(), read fresh from the
 //      Management API;
 //   3. reaches a customer only through loadCustomer(), the single scope check.
+import crypto from 'crypto';
 import { Router } from 'express';
 import { middlewares } from '../../vendor/auth0-extension-express-tools';
 
@@ -175,6 +176,12 @@ const authApi = async (path, body) => {
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
+// A password for a new account that nobody, the CCP user included, ever
+// sees. The customer replaces it from the emailed link. It has every
+// character class so it passes any password policy on the connection.
+export const unguessablePassword = () =>
+  `${crypto.randomBytes(24).toString('base64').replace(/[+/=]/g, '')}aA1!`;
+
 export const ACTIONS = {
   // The proof of concept created a password-change ticket, which returns a
   // link and emails nobody. This asks Auth0 to email the customer. The
@@ -241,6 +248,74 @@ export const ACTIONS = {
   }
 };
 
+// Invite a customer. The proof of concept created the account with a fixed
+// temporary password and sent a verification email, which doesn't let the
+// customer set a password. Here the account gets a random password nobody
+// sees, and the customer is emailed a link to choose their own.
+export const inviteCustomer = async (req) => {
+  const want = names(req.body);
+  const email = field(req.body, 'email', 254, true).toLowerCase();
+  if (!EMAIL.test(email)) throw new ScopeError(400, 'Enter a valid email address.');
+  const apps = Array.isArray(req.body.apps) ? req.body.apps : [];
+  if (!apps.length) throw new ScopeError(400, 'Choose at least one application.');
+  if (apps.some(a => typeof a !== 'string' || !req.agent.apps.includes(a))) {
+    throw new ScopeError(400, 'You can only give access to the applications you administer.');
+  }
+  const clientId = config('CUSTOMER_CLIENT_ID');
+  if (!clientId) throw new ScopeError(400, 'Invite isn\'t set up. The extension needs the customer application\'s client ID.');
+
+  let created;
+  try {
+    created = await mapi('POST', '/users', {
+      body: {
+        connection: customerConnection(),
+        email,
+        ...want,
+        password: unguessablePassword(),
+        email_verified: false,
+        verify_email: false,
+        app_metadata: { appAccess: [...new Set(apps)] }
+      }
+    });
+  } catch (e) {
+    if (e instanceof MapiError && e.status === 409) {
+      // Say where the account is, if it's one this CCP user can open.
+      const found = await mapi('GET', '/users-by-email', { query: { email, fields: 'user_id', include_fields: 'true' } });
+      let existing = null;
+      for (const u of found) {
+        try { existing = (await loadCustomer(req.agent, u.user_id)).user_id; break; } catch (err) { if (!(err instanceof ScopeError)) throw err; } // eslint-disable-line no-await-in-loop
+      }
+      const err = new ScopeError(409, 'An account with that email address already exists.');
+      err.existing = existing;
+      throw err;
+    }
+    if (e instanceof MapiError && e.status === 400) {
+      throw new ScopeError(400, `Auth0 refused the new account: ${(e.body && e.body.message) || 'invalid value'}`);
+    }
+    throw e;
+  }
+
+  // Read the account back and check it's what was asked for.
+  const after = await mapi('GET', `/users/${uid(created.user_id)}`);
+  const sameApps = JSON.stringify([...(appMeta(after).appAccess || [])].sort()) === JSON.stringify([...new Set(apps)].sort());
+  const ok = after.email === email && after.given_name === want.given_name && after.family_name === want.family_name && sameApps &&
+    (after.identities || []).some(i => i.connection === customerConnection());
+  audit(req, 'invite', created.user_id, { apps, confirmed: ok });
+  if (!ok) throw new ScopeError(NOT_APPLIED, 'The account was created but doesn\'t match the invite. Open it and check before going on.');
+
+  let message;
+  try {
+    await authApi('/dbconnections/change_password', { client_id: clientId, email, connection: customerConnection() });
+    audit(req, 'invite_email', created.user_id, { requested: true });
+    message = `Account created. Auth0 accepted the request and is emailing ${email} a link to set their password.`;
+  } catch (e) {
+    logger.log('error', `CCP invite email failed for ${created.user_id}: ${e.message}`);
+    message = 'Account created, but the set-password email couldn\'t be requested. Use Reset password to send it.';
+  }
+  const mfa = await factorsForView(created.user_id);
+  return { user: { ...view(after), mfa }, message };
+};
+
 export default () => {
   const api = Router();
 
@@ -301,6 +376,10 @@ export default () => {
     res.json({ user: { ...view(customer), mfa }, closureReasons: CLOSURE_REASONS });
   }));
 
+  api.post('/invite', wrap(async (req, res) => {
+    res.status(201).json(await inviteCustomer(req));
+  }));
+
   api.post('/users/:id/actions/:action', wrap(async (req, res) => {
     if (!Object.prototype.hasOwnProperty.call(ACTIONS, req.params.action)) throw new ScopeError(404, 'Unknown action');
     const customer = await loadCustomer(req.agent, req.params.id);
@@ -349,7 +428,7 @@ export default () => {
   // Errors: scope refusals keep their status; anything else is a 500 with a
   // generic message, and the detail goes to the log.
   api.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
-    if (err instanceof ScopeError) return res.status(err.status).json({ error: err.message });
+    if (err instanceof ScopeError) return res.status(err.status).json({ error: err.message, existing: err.existing });
     if (err && err.name === 'UnauthorizedError') return res.status(401).json({ error: 'Sign in again' });
     logger.log('error', `CCP API error: ${err && err.message} ${err && err.body ? JSON.stringify(err.body) : ''}`);
     return res.status(500).json({ error: 'Something went wrong. Try again.' });
